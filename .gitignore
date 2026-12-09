@@ -1,0 +1,21 @@
+# Local clasp project binding and OAuth credentials
+.clasp.json
+.clasprc*.json
+client_secret*.json
+credentials.json
+
+# Local secrets and portfolio exports
+.env
+.env.*
+!.env.example
+exports/
+*.xlsx
+*.csv
+*.log
+
+# Local tools and generated files
+node_modules/
+coverage/
+.vscode/
+.DS_Store
+Thumbs.db
