@@ -1,45 +1,49 @@
-/**
- * Map this bank's four-digit card suffixes to sheet tabs using Script Properties.
- * Return null if a card is missing, malformed or ambiguous within the bank.
- */
-function getCardTabs(bank, properties) {
+/** Match full account numbers or four-digit card suffixes as text, including leading zeros. */
+function getTransactionTabs(bank, properties) {
   const tabs = new Map();
-  for (const [key, tab] of Object.entries(bank.cards)) {
-    const suffix = properties[key]?.trim();
-    if (!/^\d{4}$/.test(suffix) || tabs.has(suffix)) {
-      console.warn(`Check ${key} in Script Properties. Each ${bank.name} card needs a distinct four-digit suffix.`);
+  const numberPattern = bank.numberPattern ?? /^\d{4}$/;
+  for (const [key, tab] of Object.entries(bank.tabs)) {
+    const value = properties[key]?.trim() ?? "";
+    if (!value && bank.optional) continue;
+    if (!numberPattern.test(value) || tabs.has(value)) {
+      console.warn(`Check ${key} in Script Properties. Invalid or duplicate value for ${bank.name}.`);
       return null;
     }
-    tabs.set(suffix, tab);
+    tabs.set(value, tab);
   }
   return tabs;
 }
 
 /**
- * Search Gmail one page at a time and yield { id, body } for each matching email.
+ * Search individual messages so a new reply never brings archived or imported mail back.
  * Both time limits are in milliseconds, as returned by Date.now().
  */
 function* findBankEmails(bank, startMs, endMs) {
   // Gmail searches in seconds. Include the whole second that contains startMs.
   const after = Math.floor(startMs / 1000) - 1;
   const before = Math.ceil(endMs / 1000);
-  const query = `from:${bank.sender} after:${after} before:${before}`;
-  const pageSize = 50;
-  let offset = 0;
+  const selfSent = bank.sender === "me";
+  const filter = selfSent ? `from:me to:me subject:"${bank.subject}" -in:drafts` : `from:${bank.sender}`;
+  const options = { q: `${filter} in:inbox -label:Imported after:${after} before:${before}` };
+  let owner;
 
   while (true) {
-    const threads = GmailApp.search(query, offset, pageSize);
-    if (threads.length === 0) return;
-
-    // Threads can include replies and messages outside the import window.
-    const messages = GmailApp.getMessagesForThreads(threads).flat();
-    for (const message of messages) {
-      if (!matchesBankEmail(message, bank, startMs, endMs)) continue;
-      yield { id: message.getId(), body: message.getPlainBody() };
+    const { messages = [], nextPageToken } = Gmail.Users.Messages.list("me", options);
+    if (selfSent && messages.length && !owner) {
+      owner = Gmail.Users.getProfile("me").emailAddress.toLowerCase();
     }
 
-    if (threads.length < pageSize) return;
-    offset += threads.length;
+    for (const { id } of messages) {
+      const message = GmailApp.getMessageById(id);
+      if (!message) continue;
+      const receivedAt = message.getDate();
+      if (receivedAt < startMs || receivedAt >= endMs) continue;
+      if (!matchesBankEmail(message, bank, owner)) continue;
+      yield { id, body: message.getPlainBody(), receivedAt };
+    }
+
+    if (!nextPageToken) return;
+    options.pageToken = nextPageToken;
   }
 }
 
@@ -63,53 +67,49 @@ function markMessagesAsImported(messageIds) {
   }
 }
 
-/** Return true if the sender and subject match and the email arrived in [startMs, endMs). */
-function matchesBankEmail(message, bank, startMs, endMs) {
-  const receivedMs = message.getDate().getTime();
-  if (receivedMs < startMs || receivedMs >= endMs) return false;
+/** Verify the exact sender and subject before reading the body. */
+function matchesBankEmail(message, bank, owner) {
   if (message.getSubject() !== bank.subject) return false;
 
-  // Gmail may return either an address or a display name followed by <address>.
-  const from = message.getFrom();
-  const address = from.match(/<([^>]+)>/)?.[1] ?? from;
-  return address.trim().toLowerCase() === bank.sender;
+  const from = emailAddress(message.getFrom());
+  if (bank.sender !== "me") return from === bank.sender;
+  return from === owner && emailAddress(message.getTo()) === owner && !message.isDraft();
 }
 
-/**
- * Match each email to a tab using the bank's map of card suffixes.
- * Return a map of Gmail IDs to { tab, transaction } and counts of skipped emails.
- */
-function parseBankEmails(bank, emails, cardTabs) {
+// Gmail may return a bare address or a display name followed by <address>.
+function emailAddress(header) {
+  return (header.match(/<([^>]+)>/)?.[1] ?? header).trim().toLowerCase();
+}
+
+/** Parse each email once per matching format, stopping at the first recognized transaction. */
+function parseBankEmails(formats, emails) {
   const transactions = new Map();
   let excluded = 0;
   let unrouted = 0;
 
-  for (const { id, body } of emails) {
-    const transaction = parseTransaction(bank, body);
-    if (!transaction) {
-      excluded++;
-      continue;
+  for (const { id, body, receivedAt } of emails) {
+    let transaction;
+    let tab;
+    for (const { bank, tabs } of formats) {
+      transaction = parseTransaction(bank, body, receivedAt);
+      if (!transaction) continue;
+      tab = tabs.get(transaction.card ?? transaction.account);
+      break;
     }
 
-    const tab = cardTabs.get(transaction.card);
-    if (!tab) {
-      unrouted++;
-      continue;
-    }
-
-    transactions.set(id, { tab, transaction });
+    if (!transaction) excluded++;
+    else if (!tab) unrouted++;
+    else transactions.set(id, { tab, transaction });
   }
 
   return { transactions, excluded, unrouted };
 }
 
-/**
- * Parse one plain-text email using the bank's field patterns and date format.
- * Return the transaction or null for incomplete emails and non-debit MSB notifications.
- */
-function parseTransaction(bank, body) {
-  // Normalize Vietnamese diacritics and whitespace before extracting the bank's fields.
+/** Normalize the email before applying a custom parser or the bank's field patterns. */
+function parseTransaction(bank, body, receivedAt) {
   const text = body.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (bank.parse) return bank.parse(text, receivedAt);
+
   const fields = {};
   for (const [name, pattern] of Object.entries(bank.fields)) {
     const value = text.match(pattern)?.[1] ?? "";
@@ -136,5 +136,41 @@ function parseTransaction(bank, body) {
     merchant: fields.merchant,
     amount,
     description: fields.description ?? "",
+  };
+}
+
+/** Card purchases include the merchant and the transaction time down to the second. */
+function parseTechcombankCard(text) {
+  const card = text.match(/^- VND [\d,]+ Thẻ \d \.{4} \.{4} (\d{4}) Chi tiêu: - VND (\d{1,3}(?:,\d{3})+|\d+) vào /);
+  const details = text.match(/ vào (\d{2}\/\d{2}\/\d{4}) lúc (\d{2}:\d{2}:\d{2}) tại (.+?) Hạn mức khả dụng tạm tính:/);
+  if (!card || !details) return null;
+
+  const amount = Number(card[2].replace(/,/g, ""));
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+  return {
+    card: card[1],
+    amount,
+    date: Utilities.parseDate(`${details[1]} ${details[2]}`, TIME_ZONE, "dd/MM/yyyy HH:mm:ss"),
+    merchant: details[3],
+    description: "",
+  };
+}
+
+/** Use the email timestamp because account alerts omit the transaction time. */
+function parseTechcombankTransfer(text, receivedAt) {
+  const change = text.match(/^([+-]) VND (\d{1,3}(?:,\d{3})+|\d+) Tài khoản: (\d+) Số dư:/);
+  const details = text.match(/ Số dư: VND (-?(?:\d{1,3}(?:,\d{3})+|\d+))(?: (.*))?$/);
+  if (!change || !details) return null;
+
+  const amount = Number(change[2].replace(/,/g, ""));
+  const balance = Number(details[1].replace(/,/g, ""));
+  if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(balance)) return null;
+  return {
+    date: receivedAt,
+    account: change[3],
+    description: details[2] ?? "",
+    moneyIn: change[1] === "+" ? amount : "",
+    moneyOut: change[1] === "-" ? amount : "",
+    balance,
   };
 }

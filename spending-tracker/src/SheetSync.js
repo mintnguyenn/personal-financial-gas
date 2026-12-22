@@ -1,6 +1,6 @@
 /**
- * Import transactions from bank emails received during the selected days (UTC+7).
- * Use the transaction time from the email body for the recorded date.
+ * Import inbox notifications without the Imported label for the selected days (UTC+7).
+ * Use the transaction time when available and the email timestamp for account transfers.
  * Skip rows for known Gmail IDs. Once Sheets succeeds, add Imported and remove
  * INBOX on the individual messages for new and previously recorded transactions.
  *
@@ -29,45 +29,49 @@ function importTransactions() {
   }
 }
 
-/**
- * Check each bank's card settings before reading its emails in the time window.
- * Return failed bank names and transactions grouped by tab and Gmail ID.
- */
+/** Read each sender and subject once, even when multiple formats share the same emails. */
 function collectTransactions(startMs, endMs, readEmails, properties) {
   const batches = new Map();
   const failedBanks = [];
-  const windowStart = new Date(startMs).toISOString();
-  const windowEnd = new Date(endMs).toISOString();
+  const sources = new Map();
 
   for (const bank of BANKS) {
-    const source = `${bank.name} [${windowStart}, ${windowEnd})`;
-    const cardTabs = getCardTabs(bank, properties);
-    if (!cardTabs) {
+    const tabs = getTransactionTabs(bank, properties);
+    if (!tabs) {
       failedBanks.push(bank.name);
       continue;
     }
+    if (!tabs.size) continue;
 
+    const key = `${bank.sender}|${bank.subject}`;
+    if (!sources.has(key)) sources.set(key, []);
+    sources.get(key).push({ bank, tabs });
+  }
+
+  const windowStart = new Date(startMs).toISOString();
+  const windowEnd = new Date(endMs).toISOString();
+  for (const formats of sources.values()) {
+    const names = formats.map(({ bank }) => bank.name);
+    const source = `${names.join(", ")} [${windowStart}, ${windowEnd})`;
     let result;
     try {
-      // Finish reading this bank before merging any of its messages into the batch.
-      const emails = readEmails(bank, startMs, endMs);
-      result = parseBankEmails(bank, emails, cardTabs);
+      const emails = readEmails(formats[0].bank, startMs, endMs);
+      result = parseBankEmails(formats, emails);
     } catch (error) {
       // The original error can contain private email text.
       console.warn(`${source}: read failed (${error.name}).`);
-      failedBanks.push(bank.name);
+      failedBanks.push(...names);
       continue;
     }
 
     const { transactions, excluded, unrouted } = result;
-    for (const [messageId, entry] of transactions) {
-      const { tab, transaction } = entry;
+    for (const [messageId, { tab, transaction }] of transactions) {
       if (!batches.has(tab)) batches.set(tab, new Map());
       batches.get(tab).set(messageId, transaction);
     }
 
     console.log(
-      `${source}: ${transactions.size} accepted, ${excluded} excluded, ${unrouted} unknown cards.`
+      `${source}: ${transactions.size} accepted, ${excluded} excluded, ${unrouted} unrouted.`
     );
   }
 
@@ -111,9 +115,29 @@ function writeTransactions(batches, spreadsheetId) {
 
 /** Check the tab's headers and prepare a batch of new rows sorted by transaction time. */
 function prepareRows(spreadsheet, tab, transactions) {
-  const { headerRow, firstColumn, headers, fields } = SHEET_LAYOUT;
+  const { headerRow, firstColumn } = SHEET_LAYOUT;
+  const { layout } = BANKS.find(bank => Object.values(bank.tabs).includes(tab));
+  const fields = Object.keys(layout.columns);
+  const headers = Object.values(layout.columns);
   const sheet = spreadsheet.getSheetByName(tab);
   const lastRow = sheet ? sheet.getLastRow() : 0;
+
+  // A new tab cannot deduplicate transactions already logged under the old name.
+  const previous = PREVIOUS_TAB_NAMES[tab];
+  if (previous && lastRow <= headerRow) {
+    const oldSheet = spreadsheet.getSheetByName(previous);
+    if (oldSheet && oldSheet.getLastRow() > headerRow) {
+      const [oldHeaders] = oldSheet.getRange(headerRow, firstColumn, 1, headers.length + 1).getDisplayValues();
+      // The original tab may still have its Card column during the rename.
+      if (oldHeaders[1] === "Card") oldHeaders.splice(1, 1);
+      const matches = headers.every((name, index) =>
+        oldHeaders[index] === name || (name === "Category" && oldHeaders[index] === "Transaction")
+      );
+      if (matches) {
+        throw new Error(`Rename "${previous}" to "${tab}" before importing to preserve existing message IDs.`);
+      }
+    }
+  }
 
   if (lastRow > 0) {
     const headerRange = sheet.getRange(headerRow, firstColumn, 1, headers.length);
@@ -126,6 +150,7 @@ function prepareRows(spreadsheet, tab, transactions) {
   }
 
   const pending = new Map(transactions);
+  let hasTotal = false;
   if (lastRow > headerRow) {
     const idColumn = firstColumn + fields.indexOf("messageId");
     const ids = sheet.getRange(headerRow + 1, idColumn, lastRow - headerRow, 1).getDisplayValues();
@@ -133,46 +158,57 @@ function prepareRows(spreadsheet, tab, transactions) {
       pending.delete(id.trim());
       if (pending.size === 0) break;
     }
+
+    // A transaction named "Total" still has a message ID. Earlier totals close past periods.
+    if (pending.size && !ids[ids.length - 1][0].trim()) {
+      const label = sheet.getRange(lastRow, SHEET_LAYOUT.totalLabelColumn).getDisplayValue();
+      hasTotal = label.trim() === SHEET_LAYOUT.totalLabel;
+    }
   }
 
   const rows = [];
   for (const [messageId, transaction] of pending) {
-    // Escape leading equals signs so Sheets treats email text as literal text.
-    const record = {
-      ...transaction,
-      merchant: transaction.merchant.replace(/^=/, "'="),
-      description: transaction.description.replace(/^=/, "'="),
-      messageId,
-    };
-    rows.push(fields.map(field => record[field]));
+    const record = { ...transaction, category: "", messageId };
+    rows.push(fields.map(field => {
+      const value = record[field];
+      // Keep email text beginning with "=" literal in Sheets.
+      return typeof value === "string" ? value.replace(/^=/, "'=") : value;
+    }));
   }
   const dateIndex = fields.indexOf("date");
   rows.sort((a, b) => a[dateIndex] - b[dateIndex]);
 
   const duplicates = transactions.size - rows.length;
-  return { sheet, tab, lastRow, rows, duplicates };
+  return { sheet, tab, lastRow, hasTotal, rows, duplicates, layout, headers };
 }
 
-/** Initialize an empty tab if needed, then write the new rows below the last occupied row. */
+/** Append a batch above the final Total row, or below the last occupied row if there is no total. */
 function appendRows(spreadsheet, plan) {
-  const { headerRow, firstColumn, headers } = SHEET_LAYOUT;
-  const { tab, lastRow, rows } = plan;
+  const { headerRow, firstColumn } = SHEET_LAYOUT;
+  const { tab, lastRow, rows, layout, headers } = plan;
   const sheet = plan.sheet || spreadsheet.insertSheet(tab);
 
   if (lastRow === 0) {
     sheet.getRange(SHEET_LAYOUT.dateRange).setNumberFormat("dd/MM/yyyy HH:mm");
-    sheet.getRange(SHEET_LAYOUT.amountRange).setNumberFormat("#,##0");
-    sheet.getRangeList(SHEET_LAYOUT.textRanges).setNumberFormat("@");
+    sheet.getRange(layout.amountRange).setNumberFormat("#,##0");
+    sheet.getRangeList(layout.textRanges).setNumberFormat("@");
     sheet.setFrozenRows(headerRow);
     sheet.appendRow(headers);
   }
 
-  // Account for the header just added to a previously empty tab.
-  const usedRows = Math.max(lastRow, headerRow);
-  const maxRows = sheet.getMaxRows();
-  const extraRows = usedRows + rows.length - maxRows;
-  if (extraRows > 0) sheet.insertRowsAfter(maxRows, extraRows);
+  let firstNewRow;
+  if (plan.hasTotal) {
+    // Move the whole row so Sheets keeps the user's formulas, notes and formatting.
+    sheet.insertRowsBefore(lastRow, rows.length);
+    firstNewRow = lastRow;
+  } else {
+    const usedRows = Math.max(lastRow, headerRow);
+    const maxRows = sheet.getMaxRows();
+    const extraRows = usedRows + rows.length - maxRows;
+    if (extraRows > 0) sheet.insertRowsAfter(maxRows, extraRows);
+    firstNewRow = usedRows + 1;
+  }
 
-  const destination = sheet.getRange(usedRows + 1, firstColumn, rows.length, headers.length);
+  const destination = sheet.getRange(firstNewRow, firstColumn, rows.length, headers.length);
   destination.setValues(rows);
 }
