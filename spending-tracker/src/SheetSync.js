@@ -1,5 +1,6 @@
 /**
- * Import inbox notifications without the Imported label for the selected days (UTC+7).
+ * Import inbox notifications without the Imported label in a rolling window ending now.
+ * Trash self-sent TCB-Transaction notifications that match no configured tab.
  * Use the transaction time when available and the email timestamp for account transfers.
  * Skip rows for known Gmail IDs. Once Sheets succeeds, add Imported and remove
  * INBOX on the individual messages for new and previously recorded transactions.
@@ -8,74 +9,19 @@
  * before throwing an error that names the failed banks.
  */
 function importTransactions() {
-  const today = Utilities.formatDate(new Date(), TIME_ZONE, "dd/MM/yyyy");
-  const endMs = Utilities.parseDate(today, TIME_ZONE, "dd/MM/yyyy").getTime();
-  // Vietnam uses UTC+7 year-round, so consecutive midnights are 24 hours apart.
-  const startMs = endMs - IMPORT_DAYS * 24 * 60 * 60 * 1000;
+  // Overlap runs so a delayed or missed trigger does not leave a gap.
+  const endMs = Date.now();
+  const startMs = endMs - 7 * 24 * 60 * 60 * 1000;
 
   const properties = PropertiesService.getScriptProperties().getProperties();
-  const { batches, failedBanks } = collectTransactions(startMs, endMs, findBankEmails, properties);
-  if (batches.size > 0) {
-    writeTransactions(batches, properties.SPREADSHEET_ID?.trim());
-
-    // Include stored IDs so a retry can finish a failed Gmail update.
-    const messageIds = [...batches.values()].flatMap(batch => [...batch.keys()]);
-    markMessagesAsImported(messageIds);
-  }
+  const { batches, failedBanks, trashIds } = collectTransactions(properties, startMs, endMs);
+  if (batches.size) writeTransactions(batches, properties.SPREADSHEET_ID?.trim());
+  updateInbox(batches, trashIds);
 
   // Save the completed banks before reporting a failed import.
   if (failedBanks.length > 0) {
     throw new Error(`Could not finish reading notifications from ${failedBanks.join(", ")}.`);
   }
-}
-
-/** Read each sender and subject once, even when multiple formats share the same emails. */
-function collectTransactions(startMs, endMs, readEmails, properties) {
-  const batches = new Map();
-  const failedBanks = [];
-  const sources = new Map();
-
-  for (const bank of BANKS) {
-    const tabs = getTransactionTabs(bank, properties);
-    if (!tabs) {
-      failedBanks.push(bank.name);
-      continue;
-    }
-    if (!tabs.size) continue;
-
-    const key = `${bank.sender}|${bank.subject}`;
-    if (!sources.has(key)) sources.set(key, []);
-    sources.get(key).push({ bank, tabs });
-  }
-
-  const windowStart = new Date(startMs).toISOString();
-  const windowEnd = new Date(endMs).toISOString();
-  for (const formats of sources.values()) {
-    const names = formats.map(({ bank }) => bank.name);
-    const source = `${names.join(", ")} [${windowStart}, ${windowEnd})`;
-    let result;
-    try {
-      const emails = readEmails(formats[0].bank, startMs, endMs);
-      result = parseBankEmails(formats, emails);
-    } catch (error) {
-      // The original error can contain private email text.
-      console.warn(`${source}: read failed (${error.name}).`);
-      failedBanks.push(...names);
-      continue;
-    }
-
-    const { transactions, excluded, unrouted } = result;
-    for (const [messageId, { tab, transaction }] of transactions) {
-      if (!batches.has(tab)) batches.set(tab, new Map());
-      batches.get(tab).set(messageId, transaction);
-    }
-
-    console.log(
-      `${source}: ${transactions.size} accepted, ${excluded} excluded, ${unrouted} unrouted.`
-    );
-  }
-
-  return { batches, failedBanks };
 }
 
 /** Check all destination tabs under one lock, then write each batch to its tab. */
@@ -92,7 +38,7 @@ function writeTransactions(batches, spreadsheetId) {
   try {
     const spreadsheet = SpreadsheetApp.openById(spreadsheetId);
     for (const [tab, transactions] of batches) {
-      plans.push(prepareRows(spreadsheet, tab, transactions));
+      plans.push(prepareSheetWrite(spreadsheet, tab, transactions));
     }
 
     // A bad header on the last tab must stop the import before the first write.
@@ -109,46 +55,29 @@ function writeTransactions(batches, spreadsheetId) {
   }
 
   for (const { tab, rows, duplicates } of plans) {
-    console.log(`${tab}: ${rows.length} new rows, ${duplicates} duplicate IDs.`);
+    console.log(`${tab.name}: ${rows.length} new rows, ${duplicates} duplicate IDs.`);
   }
 }
 
-/** Check the tab's headers and prepare a batch of new rows sorted by transaction time. */
-function prepareRows(spreadsheet, tab, transactions) {
+/** Read only headers and message IDs unless the last row might be a total. */
+function prepareSheetWrite(spreadsheet, tab, transactions) {
   const { headerRow, firstColumn } = SHEET_LAYOUT;
-  const { layout } = BANKS.find(bank => Object.values(bank.tabs).includes(tab));
-  const fields = Object.keys(layout.columns);
-  const headers = Object.values(layout.columns);
-  const sheet = spreadsheet.getSheetByName(tab);
-  const lastRow = sheet ? sheet.getLastRow() : 0;
+  const sheet = spreadsheet.getSheetByName(tab.name);
+  const lastRow = sheet?.getLastRow() ?? 0;
+  const fields = Object.keys(tab.layout.columns);
+  const headers = Object.values(tab.layout.columns);
 
-  // A new tab cannot deduplicate transactions already logged under the old name.
-  const previous = PREVIOUS_TAB_NAMES[tab];
-  if (previous && lastRow <= headerRow) {
-    const oldSheet = spreadsheet.getSheetByName(previous);
-    if (oldSheet && oldSheet.getLastRow() > headerRow) {
-      const [oldHeaders] = oldSheet.getRange(headerRow, firstColumn, 1, headers.length + 1).getDisplayValues();
-      // The original tab may still have its Card column during the rename.
-      if (oldHeaders[1] === "Card") oldHeaders.splice(1, 1);
-      const matches = headers.every((name, index) =>
-        oldHeaders[index] === name || (name === "Category" && oldHeaders[index] === "Transaction")
-      );
-      if (matches) {
-        throw new Error(`Rename "${previous}" to "${tab}" before importing to preserve existing message IDs.`);
-      }
-    }
+  if (tab.previousName && lastRow <= headerRow) {
+    checkPreviousTab(spreadsheet, tab, headers);
   }
-
   if (lastRow > 0) {
-    const headerRange = sheet.getRange(headerRow, firstColumn, 1, headers.length);
-    const [actual] = headerRange.getDisplayValues();
-    const valid = headers.every((name, index) => actual[index] === name);
-    if (!valid) {
-      const expected = headers.join(", ");
-      throw new Error(`Unexpected headers in sheet "${sheet.getName()}". Expected ${expected}.`);
+    const [actual] = sheet.getRange(headerRow, firstColumn, 1, headers.length).getDisplayValues();
+    if (headers.some((name, index) => actual[index] !== name)) {
+      throw new Error(`Unexpected headers in sheet "${tab.name}". Expected ${headers.join(", ")}.`);
     }
   }
 
+  // Keep the original batch intact so Gmail retries still label previously recorded IDs.
   const pending = new Map(transactions);
   let hasTotal = false;
   if (lastRow > headerRow) {
@@ -156,13 +85,10 @@ function prepareRows(spreadsheet, tab, transactions) {
     const ids = sheet.getRange(headerRow + 1, idColumn, lastRow - headerRow, 1).getDisplayValues();
     for (const [id] of ids) {
       pending.delete(id.trim());
-      if (pending.size === 0) break;
+      if (!pending.size) break;
     }
-
-    // A transaction named "Total" still has a message ID. Earlier totals close past periods.
     if (pending.size && !ids[ids.length - 1][0].trim()) {
-      const label = sheet.getRange(lastRow, SHEET_LAYOUT.totalLabelColumn).getDisplayValue();
-      hasTotal = label.trim() === SHEET_LAYOUT.totalLabel;
+      hasTotal = isTotalRow(sheet, lastRow, fields, tab.layout.totalFields);
     }
   }
 
@@ -179,36 +105,86 @@ function prepareRows(spreadsheet, tab, transactions) {
   rows.sort((a, b) => a[dateIndex] - b[dateIndex]);
 
   const duplicates = transactions.size - rows.length;
-  return { sheet, tab, lastRow, hasTotal, rows, duplicates, layout, headers };
+  return { sheet, tab, lastRow, hasTotal, rows, duplicates, headers };
 }
 
-/** Append a batch above the final Total row, or below the last occupied row if there is no total. */
+/** A new tab would lose duplicate protection if its IDs still live under the previous name. */
+function checkPreviousTab(spreadsheet, tab, headers) {
+  const { firstColumn, headerRow } = SHEET_LAYOUT;
+  const previous = spreadsheet.getSheetByName(tab.previousName);
+  if (!previous || previous.getLastRow() <= headerRow) return;
+
+  // Older tabs may also have Card and Transaction columns.
+  const oldWidth = Object.keys(CARD_LAYOUT.columns).length + 1;
+  const width = Math.min(previous.getMaxColumns() - firstColumn + 1, oldWidth);
+  const [oldHeaders] = previous.getRange(headerRow, firstColumn, 1, width).getDisplayValues();
+  if (oldHeaders[1] === "Card") oldHeaders.splice(1, 1);
+  if (tab.layout === MSB_MDIGI_LAYOUT && ["Transaction", "Category"].includes(oldHeaders[3])) {
+    oldHeaders.splice(3, 1);
+  }
+  const matches = headers.every((name, index) =>
+    oldHeaders[index] === name || (name === "Category" && oldHeaders[index] === "Transaction")
+  );
+  if (matches) {
+    throw new Error(`Rename "${tab.previousName}" to "${tab.name}" before importing to preserve existing message IDs.`);
+  }
+}
+
+/** Only the last row without a message ID can be the open statement's total. */
+function isTotalRow(sheet, row, fields, totalFields) {
+  const { firstColumn, totalLabelColumn, totalLabel } = SHEET_LAYOUT;
+  const [formulas] = sheet.getRange(row, firstColumn, 1, fields.length).getFormulas();
+  if (totalFields.some(field => /\bSUM\s*\(/i.test(formulas[fields.indexOf(field)]))) return true;
+  return sheet.getRange(row, totalLabelColumn).getDisplayValue().trim() === totalLabel;
+}
+
 function appendRows(spreadsheet, plan) {
-  const { headerRow, firstColumn } = SHEET_LAYOUT;
-  const { tab, lastRow, rows, layout, headers } = plan;
-  const sheet = plan.sheet || spreadsheet.insertSheet(tab);
+  const { headerRow, firstColumn, dateRange } = SHEET_LAYOUT;
+  const { tab, lastRow, rows, headers, hasTotal } = plan;
+  const { layout } = tab;
+  const sheet = plan.sheet ?? spreadsheet.insertSheet(tab.name);
 
   if (lastRow === 0) {
-    sheet.getRange(SHEET_LAYOUT.dateRange).setNumberFormat("dd/MM/yyyy HH:mm");
+    sheet.getRange(dateRange).setNumberFormat("dd/MM/yyyy HH:mm");
     sheet.getRange(layout.amountRange).setNumberFormat("#,##0");
     sheet.getRangeList(layout.textRanges).setNumberFormat("@");
     sheet.setFrozenRows(headerRow);
     sheet.appendRow(headers);
   }
 
-  let firstNewRow;
-  if (plan.hasTotal) {
-    // Move the whole row so Sheets keeps the user's formulas, notes and formatting.
+  const firstNewRow = hasTotal ? lastRow : Math.max(lastRow, headerRow) + 1;
+  if (hasTotal) {
+    // Move the entire row, preserving formulas, formatting and notes.
     sheet.insertRowsBefore(lastRow, rows.length);
-    firstNewRow = lastRow;
   } else {
-    const usedRows = Math.max(lastRow, headerRow);
     const maxRows = sheet.getMaxRows();
-    const extraRows = usedRows + rows.length - maxRows;
+    const extraRows = firstNewRow + rows.length - 1 - maxRows;
     if (extraRows > 0) sheet.insertRowsAfter(maxRows, extraRows);
-    firstNewRow = usedRows + 1;
+  }
+
+  if (layout.columns.category && lastRow > 0) {
+    const column = firstColumn + headers.indexOf(layout.columns.category);
+    copyCategoryDropdown(sheet, column, firstNewRow, rows.length);
   }
 
   const destination = sheet.getRange(firstNewRow, firstColumn, rows.length, headers.length);
+  // Inserted rows can inherit bold text from the total below.
+  if (hasTotal) destination.setFontWeight("normal");
   destination.setValues(rows);
+}
+
+/** Copy the chip rule without copying the category selected on the first transaction. */
+function copyCategoryDropdown(sheet, column, firstRow, count) {
+  const templateRow = SHEET_LAYOUT.headerRow + 1;
+  const firstTarget = Math.max(firstRow, templateRow + 1);
+  const endRow = firstRow + count;
+  if (firstTarget >= endRow) return;
+
+  const template = sheet.getRange(templateRow, column);
+  if (!template.getDataValidation()) return;
+
+  // copyTo uses only the top-left cell of its destination.
+  for (let row = firstTarget; row < endRow; row++) {
+    template.copyTo(sheet.getRange(row, column), SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
+  }
 }
